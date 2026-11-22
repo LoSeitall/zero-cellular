@@ -1,0 +1,49 @@
+{
+  "app_name": "Zero Cellular",
+  "package_name": "zero-cellular",
+  "version": "1.0.0",
+  "bin_name": "zero-cellular",
+  "description": "Standalone 4G LTE Phone, SMS, and Mobile Data app for CardputerZero",
+  "store": {
+    "summary": "4G LTE VoLTE phone, SMS messaging, and mobile data for CardputerZero",
+    "description": "Zero Cellular is a standalone native CardputerZero application for 4G LTE cellular modules (QDC507). Make and receive VoLTE voice calls with live speaker/mic gain control, send and read SMS conversations with full CJK and multi-part support, monitor LTE signal strength and band metrics, and toggle usb0 mobile data without interrupting calls or SMS.",
+    "locales": {
+      "zh-CN": {
+        "summary": "适用于 CardputerZero 的独立 4G VoLTE 通话、短信与移动数据应用",
+        "description": "Zero Cellular 是专为 CardputerZero 打造的原生独立 4G 蜂窝通信应用（适配 QDC507 模块）。支持 VoLTE 高清语音通话与实时扬声器/麦克风增益调节、中英文长短信收发与会话管理、实时 4G 信号与频段监测，以及在不中断通话与短信的前提下开关 usb0 移动数据。"
+      },
+      "ja": {
+        "summary": "CardputerZero 向けの独立した 4G VoLTE 通話・SMS・モバイルデータアプリ",
+        "description": "Zero Cellular は CardputerZero 専用のネイティブ 4G セルラーアプリ（QDC507 モジュール対応）です。VoLTE 音声通話と音量・マイクゲイン調整、CJK 対応の長文 SMS 送受信、LTE 電波強度・バンド表示、通話や SMS を妨げない usb0 モバイルデータのオン/オフに対応しています。"
+      }
+    },
+    "icon": "assets/images/zero-cellular.png",
+    "screenshots": [
+      "assets/images/screenshot01.png",
+      "assets/images/screenshot02.png",
+      "assets/images/screenshot03.png",
+      "assets/images/screenshot04.png",
+      "assets/images/screenshot05.png"
+    ],
+    "categories": [
+      "Radio & Comms",
+      "Hardware & IoT"
+    ],
+    "permissions": {
+      "camera": false,
+      "microphone": true,
+      "imu": false,
+      "network": true,
+      "additional_hardware": true,
+      "background_service": true,
+      "external_display": false
+    },
+    "author": {
+      "display_name": "hexbyte42-bot",
+      "github": "hexbyte42-bot"
+    },
+    "source_repo": "https://github.com/hexbyte42-bot/zero-cellular",
+    "license": "MPL-2.0",
+    "share_code": "CELL"
+  }
+}

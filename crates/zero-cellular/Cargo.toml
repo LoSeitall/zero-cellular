@@ -1,0 +1,13 @@
+[package]
+name = "zero-cellular"
+version = "1.0.0"
+edition = "2021"
+description = "Standalone 4G LTE Phone, SMS, and Mobile Data app for CardputerZero"
+license = "MPL-2.0"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+ab_glyph = "0.2"
+png = "0.17"

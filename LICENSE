@@ -1,0 +1,10 @@
+Mozilla Public License Version 2.0
+==================================
+
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+Note: The prebuilt QDC507 kernel modules under `assets/voice-runtime/`
+(`qdc507_aprv3.ko`, `qdc507_voice.ko`) are distributed under the GNU
+General Public License v2.0; see `assets/voice-runtime/COPYING-GPL-2.0`.

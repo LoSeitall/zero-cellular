@@ -1,0 +1,56 @@
+# Zero Cellular
+
+Standalone native 4G LTE **Phone, SMS, Mobile Data, and Modem Debug** application for **M5Stack CardputerZero** (QDC507 4G LTE module), designed and packaged according to the official [CardputerZero App Development Specification](https://cardputer.cc/#/documents/cp0-dev).
+
+Pure-Rust native application — renders directly to `/dev/fb_lcd` (320×170 RGB565) via `mmap` with FreeType-hinted system fonts (`DejaVu Sans` + `Noto Sans CJK SC Medium`) and reads the TCA8418C keyboard directly via Linux `evdev`.
+
+## Features
+
+- **VoLTE Voice Calls (`Phone`)**: Outgoing dialer, recent call history, incoming call ringtone & alert, live `MM:SS` timer, DTMF tones, instant software mic mute, speaker volume & mic gain controls, powered by `zero-celld` with a 16-tap Blackman-sinc `RateBridge`, USB 1 ms zero-packet drop PLC, and PipeWire audio routing.
+- **SMS Messaging (`SMS`)**: Thread list with unread badges, wrapped chat bubbles (full Latin + CJK support), inline reply composer, and multi-part GSM-7 / UCS-2 SMS composer with character & segment counter.
+- **LTE Telemetry & Settings (`Set`)**: Live operator, LTE band, RSRP signal bars, battery & clock in top bar; toggle `usb0` mobile data cleanly via NetworkManager without interrupting VoLTE/SMS; configure speaker volume, mic gain, daemon status, and auto-start/stop behavior.
+- **Modem Debug & Factory Setup (`Dbg`)**:
+  - `1.Status`: 7-point readiness checklist (USB ID `2c7c:0125`, `/dev/cell-at` & SIM, VoLTE/IMS, ECM `usb0`, Root ADB, UAC `Baiwang`, Voice PCM `00-04`).
+  - `2.AT Cmd`: Interactive AT command console with built-in preset commands.
+  - `3.Setup`: One-click or step-by-step setup for brand-new factory `2ca3:4006` QDC507-GL modules (IMS/VoLTE activation, `QADBKEY` Root ADB unlock, `2c7c:0125` + ECM + UAC configuration, and `/tmp` voice driver injection).
+- **CardputerZero Spec Compliance**:
+  - Unprivileged UI binary (`/usr/bin/zero-cellular`, runs as `pi`, never root)
+  - Background systemd service (`zero-celld.service`) declared via `permissions.background_service: true`
+  - User configuration stored in `$HOME/.config/zero-cellular/config.json`
+  - Full-bleed 256×256 square PNG icon (`assets/images/zero-cellular.png`) + 320×170 PNG Store screenshots
+  - `CP0_keys.md` controls: `F/Z/X/C` arrow navigation in non-text modes, short `Esc` back / long-press `Esc` exit to APPLaunch, `Fn+H` (or `?`) help overlay, `Fn+U/I` brightness, `Fn+S/D/A` volume/mute.
+
+## Keyboard Shortcuts
+
+| Key | Action |
+|---|---|
+| `Tab` | Switch tabs: `Phone` → `SMS` → `Set` → `Dbg` |
+| `F / X / Z / C` (or `Fn + F/X/Z/C`) | Up / Down / Left / Right in navigation modes |
+| `0–9`, `+`, `*`, `#` | Type dialer digits (Phone) or send DTMF (Active Call) |
+| `Enter` | Dial / Answer / Open Thread / Send / Toggle Setting |
+| `Esc` (short press) | Back / Clear / Reject or Hangup Call |
+| `Esc` (long press 0.85s) | Exit back to APPLaunch |
+| `N` (SMS tab) | Compose new SMS |
+| `D` / `Del` | Delete selected recent call or SMS conversation |
+| `M` / `Space` (In-Call) | Toggle microphone mute |
+| `Fn + H` or `?` | Toggle in-app shortcuts help |
+| `Fn + D / S / A` | Speaker volume + / - / Mute |
+| `Fn + U / I` | Screen brightness - / + |
+
+## Building & Packaging
+
+```bash
+# Run unit tests
+cargo test
+
+# Cross-compile for CardputerZero (arm64)
+cargo build --release --target aarch64-unknown-linux-gnu
+
+# Package zero-cellular_1.0.0-1_arm64.deb (on arm64 Debian / dpkg-deb host)
+./packaging/build-deb.sh
+```
+
+## License
+
+- Application & daemon (`zero-cellular`, `zero-celld`): **MPL-2.0** (see [LICENSE](LICENSE))
+- Bundled QDC507 voice kernel modules (`assets/voice-runtime/`): **GPL-2.0** (see [COPYING-GPL-2.0](assets/voice-runtime/COPYING-GPL-2.0))

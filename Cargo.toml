@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zero-celld",
+    "crates/zero-cellular",
+]
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = false

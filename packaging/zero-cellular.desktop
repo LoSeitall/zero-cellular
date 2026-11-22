@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Zero Cellular
+Comment=4G LTE VoLTE phone, SMS, and mobile data for CardputerZero
+Exec=/usr/bin/zero-cellular
+Icon=share/images/zero-cellular.png
+Terminal=false
+Categories=Network;Telephony;
+StartupNotify=false

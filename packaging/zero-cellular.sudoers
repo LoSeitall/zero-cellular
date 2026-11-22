@@ -1,0 +1,3 @@
+# zero-cellular: allow the unprivileged UI (user pi) to start/stop its own
+# background cellular daemon from Settings, and nothing else.
+pi ALL=(root) NOPASSWD: /usr/bin/systemctl start zero-celld.service, /usr/bin/systemctl stop zero-celld.service

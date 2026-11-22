@@ -1,0 +1,13 @@
+[Unit]
+Description=Zero Cellular daemon (QDC507 4G LTE voice, SMS, and mobile data)
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/zero-celld --device /dev/cell-at --sock /run/cell.sock --db /var/lib/zero-cellular/cell.db --iface usb0
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
