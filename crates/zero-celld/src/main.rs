@@ -269,10 +269,40 @@ fn detect_modem_usb_id() -> String {
     "none".into()
 }
 
-/// If a factory 2ca3:4006 modem is attached without /dev/cell-at bound yet,
-/// load Linux `option` and register its VID/PID so ttyUSB0..3 + /dev/cell-at appear.
+/// Install the per-user WirePlumber drop-in from /usr/share/zero-cellular/ into
+/// ~/.config/wireplumber/wireplumber.conf.d/ so PipeWire leaves the QDC507 UAC
+/// card ("Baiwang") exclusively for zero-cellular-daemon (zero root /etc writes).
+fn ensure_user_wireplumber_rule() {
+    let src = std::path::Path::new("/usr/share/zero-cellular/51-ignore-qdc507-uac.conf");
+    if !src.exists() {
+        return;
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/pi".into());
+    let dst_dir = std::path::PathBuf::from(home)
+        .join(".config")
+        .join("wireplumber")
+        .join("wireplumber.conf.d");
+    let dst = dst_dir.join("51-ignore-qdc507-uac.conf");
+    if dst.exists() {
+        return;
+    }
+    if std::fs::create_dir_all(&dst_dir).is_ok() && std::fs::copy(src, &dst).is_ok() {
+        log("installed user WirePlumber UAC rule");
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "restart", "wireplumber"])
+            .env("XDG_RUNTIME_DIR", "/run/user/1000")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/run/user/1000/bus",
+            )
+            .status();
+    }
+}
+
+/// If a factory 2ca3:4006 modem is attached and running with root privilege,
+/// bind the Linux `option` driver; when running unprivileged, this is a no-op.
 fn ensure_factory_serial_bound() {
-    if detect_modem_usb_id() != "2ca3:4006" {
+    if unsafe { libc::geteuid() } != 0 || detect_modem_usb_id() != "2ca3:4006" {
         return;
     }
     let _ = std::process::Command::new("modprobe").arg("option").status();
@@ -371,6 +401,7 @@ struct Daemon {
     last_audio_try: i64,
     mic_gain: u8,
     reboot_pending: bool,
+    stop_pending: bool,
     at_gen: u64,
 }
 
@@ -1220,6 +1251,14 @@ impl Daemon {
                 self.reboot_pending = true;
                 Ok(json!({"rebooting": true}))
             }
+            "daemon.stop" => {
+                if self.call.is_some() {
+                    Err("cannot stop daemon during an active call".into())
+                } else {
+                    self.stop_pending = true;
+                    Ok(json!({"stopping": true}))
+                }
+            }
             "voice.status" => Ok(json!({
                 "drivers_loaded": voice::drivers_loaded(),
                 "audio_active": self.audio.is_some(),
@@ -1271,7 +1310,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     // ---- ctl subcommand ----
     if args.len() >= 2 && args[1] == "ctl" {
-        let sock = arg_value(&args, "--sock").unwrap_or_else(|| "/run/cell.sock".into());
+        let sock = arg_value(&args, "--sock")
+            .unwrap_or_else(|| "/var/lib/zero-cellular/cell.sock".into());
         let method = args.get(2).cloned().unwrap_or_else(|| "ping".into());
         let params: Value = args
             .get(3)
@@ -1288,12 +1328,17 @@ fn main() {
     }
     // ---- daemon ----
     let device = arg_value(&args, "--device").unwrap_or_else(|| "/dev/cell-at".into());
-    let sock = arg_value(&args, "--sock").unwrap_or_else(|| "/run/cell.sock".into());
+    let sock = arg_value(&args, "--sock")
+        .unwrap_or_else(|| "/var/lib/zero-cellular/cell.sock".into());
     let db = arg_value(&args, "--db").unwrap_or_else(|| "/var/lib/zero-cellular/cell.db".into());
     let iface = arg_value(&args, "--iface").unwrap_or_else(|| "usb0".into());
     if let Some(parent) = std::path::Path::new(&db).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    if let Some(parent) = std::path::Path::new(&sock).parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    ensure_user_wireplumber_rule();
     let store = store::Store::open(&db).expect("open store");
     // Wait for the module to answer (it may still be enumerating, or a brand-new
     // factory 2ca3:4006 modem may need `option` bound first).
@@ -1348,6 +1393,7 @@ fn main() {
         last_audio_try: 0,
         mic_gain: 100,
         reboot_pending: false,
+        stop_pending: false,
         at_gen: 0,
     };
     daemon.sweep();
@@ -1441,6 +1487,14 @@ fn main() {
             }
             Ev::Job(job) => {
                 daemon.handle_job(job);
+                if daemon.stop_pending {
+                    log("daemon stop requested — exiting cleanly");
+                    daemon.stop_ring();
+                    daemon.stop_audio();
+                    let _ = std::fs::remove_file(&sock);
+                    std::thread::sleep(Duration::from_millis(120));
+                    std::process::exit(0);
+                }
                 if daemon.reboot_pending {
                     // The reply is already on its way to the client.
                     // Reset the module, then exit: the AT fd is dead

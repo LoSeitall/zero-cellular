@@ -27,9 +27,11 @@ impl IpcServer {
     pub fn start(path: &str, job_tx: Sender<Job>) -> std::io::Result<IpcServer> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
-        // root:dialout, 0660 — the shell (user pi, group dialout) may connect.
+        // 0660 — owned by the unprivileged service user (pi) so the UI can connect.
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
-        set_socket_group(path, "dialout");
+        if unsafe { libc::geteuid() } == 0 {
+            set_socket_group(path, "dialout");
+        }
         let server = IpcServer {
             subs: Arc::new(Mutex::new(Vec::new())),
         };

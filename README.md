@@ -6,7 +6,7 @@ Pure-Rust native application — renders directly to `/dev/fb_lcd` (320×170 RGB
 
 ## Features
 
-- **VoLTE Voice Calls (`Phone`)**: Outgoing dialer, recent call history, incoming call ringtone & alert, live `MM:SS` timer, DTMF tones, instant software mic mute, speaker volume & mic gain controls, powered by `zero-celld` with a 16-tap Blackman-sinc `RateBridge`, USB 1 ms zero-packet drop PLC, and PipeWire audio routing.
+- **VoLTE Voice Calls (`Phone`)**: Outgoing dialer, recent call history, incoming call ringtone & alert, live `MM:SS` timer, DTMF tones, instant software mic mute, speaker volume & mic gain controls, powered by `zero-cellular-daemon` with a 16-tap Blackman-sinc `RateBridge`, USB 1 ms zero-packet drop PLC, and PipeWire audio routing.
 - **SMS Messaging (`SMS`)**: Thread list with unread badges, wrapped chat bubbles (full Latin + CJK support), inline reply composer, and multi-part GSM-7 / UCS-2 SMS composer with character & segment counter.
 - **LTE Telemetry & Settings (`Set`)**: Live operator, LTE band, RSRP signal bars, battery & clock in top bar; toggle `usb0` mobile data cleanly via NetworkManager without interrupting VoLTE/SMS; configure speaker volume, mic gain, daemon status, and auto-start/stop behavior.
 - **Modem Debug & Factory Setup (`Dbg`)**:
@@ -15,7 +15,7 @@ Pure-Rust native application — renders directly to `/dev/fb_lcd` (320×170 RGB
   - `3.Setup`: One-click or step-by-step setup for brand-new factory `2ca3:4006` QDC507-GL modules (IMS/VoLTE activation, `QADBKEY` Root ADB unlock, `2c7c:0125` + ECM + UAC configuration, and `/tmp` voice driver injection).
 - **CardputerZero Spec Compliance**:
   - Unprivileged UI binary (`/usr/bin/zero-cellular`, runs as `pi`, never root)
-  - Background systemd service (`zero-celld.service`) declared via `permissions.background_service: true`
+  - Background systemd service (`zero-cellular-daemon.service`, running as unprivileged `User=pi`) declared via `permissions.background_service: true`
   - User configuration stored in `$HOME/.config/zero-cellular/config.json`
   - Full-bleed 256×256 square PNG icon (`assets/images/zero-cellular.png`) + 320×170 PNG Store screenshots
   - `CP0_keys.md` controls: `F/Z/X/C` arrow navigation in non-text modes, short `Esc` back / long-press `Esc` exit to APPLaunch, `Fn+H` (or `?`) help overlay, `Fn+U/I` brightness, `Fn+S/D/A` volume/mute.
@@ -52,5 +52,5 @@ cargo build --release --target aarch64-unknown-linux-gnu
 
 ## License
 
-- Application & daemon (`zero-cellular`, `zero-celld`): **MPL-2.0** (see [LICENSE](LICENSE))
+- Application & daemon (`zero-cellular`, `zero-cellular-daemon`): **MPL-2.0** (see [LICENSE](LICENSE))
 - Bundled QDC507 voice kernel modules (`assets/voice-runtime/`): **GPL-2.0** (see [COPYING-GPL-2.0](assets/voice-runtime/COPYING-GPL-2.0))

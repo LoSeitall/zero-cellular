@@ -1,14 +1,12 @@
-# QDC507 4G LTE modem:
-#   - Configured identity: 2c7c:0125 (standard Quectel-compatible ECM + ADB + UAC)
-#   - Factory identity:    2ca3:4006 (requires binding Linux 'option' serial driver)
+# QDC507 4G LTE modem udev rules (pure declarative — no RUN/PROGRAM/IMPORT).
 #
-# 1. Auto-bind 'option' driver for brand-new factory 2ca3:4006 modules so ttyUSB0..3 appear.
-ACTION=="add", SUBSYSTEM=="usb", ATTR{idVendor}=="2ca3", ATTR{idProduct}=="4006", RUN+="/bin/sh -c '/sbin/modprobe option && echo 2ca3 4006 > /sys/bus/usb-serial/drivers/option1/new_id 2>/dev/null || true'"
-
-# 2. Stable /dev/cell-at symlink for USB interface 02 (AT command port), dialout 0660.
+# 1. Stable /dev/cell-at symlink for USB interface 02 (AT command port), dialout 0660.
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0125", ENV{ID_USB_INTERFACE_NUM}=="02", SYMLINK+="cell-at", MODE="0660", GROUP="dialout"
 SUBSYSTEM=="tty", ATTRS{idVendor}=="2ca3", ATTRS{idProduct}=="4006", ENV{ID_USB_INTERFACE_NUM}=="02", SYMLINK+="cell-at", MODE="0660", GROUP="dialout"
 
-# 3. Isolate from ModemManager so it never grabs /dev/cell-at or conflicts with zero-celld.
+# 2. Allow plugdev user (pi) non-root access to the QDC507 ADB USB interface.
+SUBSYSTEM=="usb", ATTR{idVendor}=="2c7c", ATTR{idProduct}=="0125", MODE="0660", GROUP="plugdev"
+
+# 3. Isolate from ModemManager so it never grabs /dev/cell-at or conflicts with zero-cellular-daemon.
 ATTRS{idVendor}=="2c7c", ATTRS{idProduct}=="0125", ENV{ID_MM_DEVICE_IGNORE}="1"
 ATTRS{idVendor}=="2ca3", ATTRS{idProduct}=="4006", ENV{ID_MM_DEVICE_IGNORE}="1"

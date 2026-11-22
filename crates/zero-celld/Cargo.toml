@@ -5,6 +5,10 @@ edition = "2021"
 description = "Standalone 4G LTE voice, SMS, and mobile data daemon for CardputerZero (QDC507)"
 license = "MPL-2.0"
 
+[[bin]]
+name = "zero-cellular-daemon"
+path = "src/main.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

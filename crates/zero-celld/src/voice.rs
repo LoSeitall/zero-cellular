@@ -34,6 +34,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const RUNTIME_DIR: &str = "/var/lib/zero-cellular/voice-runtime";
+const RUNTIME_ARCHIVE: &str = "/usr/share/zero-cellular/voice-runtime.tar.gz";
 const STATE_DIR: &str = "/var/lib/zero-cellular";
 const KO_APR: &str = "qdc507_aprv3.ko";
 const KO_VOICE: &str = "qdc507_voice.ko";
@@ -172,6 +173,23 @@ pub fn ensure_runtime() -> Result<(), String> {
 fn ensure_runtime_once() -> Result<(), String> {
     if drivers_loaded() {
         return Ok(());
+    }
+    let dir = Path::new(RUNTIME_DIR);
+    let missing = [KO_APR, KO_VOICE, BRIDGE]
+        .iter()
+        .any(|name| !dir.join(name).exists());
+    if missing && Path::new(RUNTIME_ARCHIVE).exists() {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = run(
+            "tar",
+            &["-xzf", RUNTIME_ARCHIVE, "-C", RUNTIME_DIR],
+            Duration::from_secs(15),
+        );
+    }
+    for name in [KO_APR, KO_VOICE, BRIDGE] {
+        if !dir.join(name).exists() {
+            return Err(format!("missing runtime asset: {}/{}", RUNTIME_DIR, name));
+        }
     }
     for name in [KO_APR, KO_VOICE, BRIDGE] {
         adb_push(

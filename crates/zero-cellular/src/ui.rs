@@ -1046,7 +1046,7 @@ fn draw_debug_status(
     if !app.connected {
         canvas.fill_round_rect(x, y, w, h, 6, CARD_BG);
         canvas.draw_round_rect(x, y, w, h, 6, CARD_BORDER);
-        let msg = "Daemon offline — start zero-celld";
+        let msg = "Daemon offline — check Settings";
         let mw = font.measure(msg, 12, true);
         font.draw(canvas, (W as i32 - mw) / 2, y + 38, msg, 12, true, RED);
         return;

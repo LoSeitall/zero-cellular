@@ -1027,10 +1027,10 @@ impl AppState {
             4 => {
                 let start = if dir == 0 { !self.connected } else { dir > 0 };
                 if start {
-                    self.set_toast("Starting zero-celld...", false);
+                    self.set_toast("Starting daemon...", false);
                     let _ = cmd_tx.send(DaemonCmd::StartDaemon);
                 } else {
-                    self.set_toast("Stopping zero-celld...", false);
+                    self.set_toast("Stopping daemon...", false);
                     let _ = cmd_tx.send(DaemonCmd::StopDaemon);
                 }
             }

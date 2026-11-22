@@ -4,14 +4,15 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::process::Command;
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
-pub const DEFAULT_SOCK: &str = "/run/cell.sock";
-pub const SERVICE_NAME: &str = "zero-celld.service";
+pub const DEFAULT_SOCK: &str = "/var/lib/zero-cellular/cell.sock";
+const DAEMON_BIN: &str = "/usr/bin/zero-cellular-daemon";
 
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
@@ -518,7 +519,7 @@ fn handle_cmd(sock: &str, cmd: DaemonCmd, ev_tx: &Sender<DaemonEvent>) {
                 return;
             }
             send_toast(ev_tx, "Starting cellular daemon...".into(), false);
-            if let Err(e) = run_systemctl("start") {
+            if let Err(e) = start_daemon(sock) {
                 send_toast(ev_tx, e, true);
                 return;
             }
@@ -705,19 +706,53 @@ fn handle_cmd(sock: &str, cmd: DaemonCmd, ev_tx: &Sender<DaemonEvent>) {
                 Err(e) => send_toast(ev_tx, format!("Delete failed: {}", e), true),
             }
         }
-        DaemonCmd::SetNet(on) => match rpc(sock, "net.set", &json!({"on": on})) {
-            Ok(v) => {
-                let info = NetInfo::from_json(&v);
-                let msg = if info.pdp_active {
-                    "Mobile data ON"
-                } else {
-                    "Mobile data OFF"
-                };
-                let _ = ev_tx.send(DaemonEvent::Net(info));
-                send_toast(ev_tx, msg.into(), false);
+        DaemonCmd::SetNet(on) => {
+            // Run nmcli directly from the local active UI session first (authorized
+            // by stock Polkit rules for user pi in group netdev/sudo without root),
+            // falling back to daemon RPC if unavailable.
+            let local_ok = toggle_usb0_local(on);
+            if local_ok.is_ok() {
+                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                while on && std::time::Instant::now() < deadline {
+                    if let Ok(v) = rpc(sock, "net.info", &json!({})) {
+                        let info = NetInfo::from_json(&v);
+                        if info.pdp_active {
+                            let _ = ev_tx.send(DaemonEvent::Net(info));
+                            send_toast(ev_tx, "Mobile data ON".into(), false);
+                            return;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+                if !on {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+                if let Ok(v) = rpc(sock, "net.info", &json!({})) {
+                    let info = NetInfo::from_json(&v);
+                    let msg = if info.pdp_active {
+                        "Mobile data ON"
+                    } else {
+                        "Mobile data OFF"
+                    };
+                    let _ = ev_tx.send(DaemonEvent::Net(info));
+                    send_toast(ev_tx, msg.into(), false);
+                    return;
+                }
             }
-            Err(e) => send_toast(ev_tx, format!("Data error: {}", e), true),
-        },
+            match rpc(sock, "net.set", &json!({"on": on})) {
+                Ok(v) => {
+                    let info = NetInfo::from_json(&v);
+                    let msg = if info.pdp_active {
+                        "Mobile data ON"
+                    } else {
+                        "Mobile data OFF"
+                    };
+                    let _ = ev_tx.send(DaemonEvent::Net(info));
+                    send_toast(ev_tx, msg.into(), false);
+                }
+                Err(e) => send_toast(ev_tx, format!("Data error: {}", e), true),
+            }
+        }
         DaemonCmd::LoadVoice => match rpc_timeout(sock, "voice.load", &json!({}), 30) {
             Ok(_) => {
                 if let Ok(v) = rpc(sock, "voice.status", &json!({})) {
@@ -734,15 +769,15 @@ fn handle_cmd(sock: &str, cmd: DaemonCmd, ev_tx: &Sender<DaemonEvent>) {
             }
             Err(e) => send_toast(ev_tx, format!("Reboot: {}", e), true),
         },
-        DaemonCmd::StartDaemon => match run_systemctl("start") {
+        DaemonCmd::StartDaemon => match start_daemon(sock) {
             Ok(()) => {
-                send_toast(ev_tx, "Starting zero-celld...".into(), false);
+                send_toast(ev_tx, "Starting daemon...".into(), false);
                 std::thread::sleep(Duration::from_millis(1200));
                 handle_cmd(sock, DaemonCmd::RefreshAll, ev_tx);
             }
             Err(e) => send_toast(ev_tx, e, true),
         },
-        DaemonCmd::StopDaemon => match run_systemctl("stop") {
+        DaemonCmd::StopDaemon => match stop_daemon(sock) {
             Ok(()) => {
                 let _ = ev_tx.send(DaemonEvent::Connected(false));
                 send_toast(ev_tx, "Daemon stopped".into(), false);
@@ -752,21 +787,58 @@ fn handle_cmd(sock: &str, cmd: DaemonCmd, ev_tx: &Sender<DaemonEvent>) {
     }
 }
 
-pub fn run_systemctl(action: &str) -> Result<(), String> {
-    let out = Command::new("sudo")
-        .args(["-n", "/usr/bin/systemctl", action, SERVICE_NAME])
+fn toggle_usb0_local(on: bool) -> Result<(), String> {
+    let sub = if on { "connect" } else { "disconnect" };
+    let out = Command::new("nmcli")
+        .args(["dev", sub, "usb0"])
         .output()
-        .map_err(|e| format!("systemctl {}: {}", action, e))?;
+        .map_err(|e| format!("nmcli: {}", e))?;
     if out.status.success() {
-        Ok(())
-    } else {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
-            format!("systemctl {} failed", action)
-        } else {
-            err
-        })
+        return Ok(());
     }
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if (on && err.contains("already"))
+        || (!on && (err.contains("not active") || err.contains("disconnected")))
+    {
+        return Ok(());
+    }
+    Err(err)
+}
+
+/// Start `zero-cellular-daemon` as an unprivileged detached process (same user `pi`,
+/// zero sudo required).
+pub fn start_daemon(sock: &str) -> Result<(), String> {
+    if UnixStream::connect(sock).is_ok() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(DAEMON_BIN);
+    cmd.args([
+        "--device",
+        "/dev/cell-at",
+        "--sock",
+        sock,
+        "--db",
+        "/var/lib/zero-cellular/cell.db",
+        "--iface",
+        "usb0",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("start {}: {}", DAEMON_BIN, e))
+}
+
+/// Ask `zero-cellular-daemon` to exit cleanly via IPC (zero sudo required).
+pub fn stop_daemon(sock: &str) -> Result<(), String> {
+    rpc(sock, "daemon.stop", &json!({})).map(|_| ())
 }
 
 fn send_toast(tx: &Sender<DaemonEvent>, text: String, is_err: bool) {

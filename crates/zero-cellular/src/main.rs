@@ -51,10 +51,10 @@ fn main() {
     let mut canvas = Canvas::open(headless);
     let mut fonts = FontEngine::load();
 
-    // Connect to zero-celld in background threads (never blocks UI startup).
+    // Connect to zero-cellular-daemon in background threads (never blocks UI startup).
     // If the daemon was previously stopped (e.g. via "Stop Daemon on Exit"),
-    // auto-start zero-celld.service when launching interactively.
-    let daemon = client::spawn_client(sock, quit.clone());
+    // auto-start zero-cellular-daemon when launching interactively.
+    let daemon = client::spawn_client(sock.clone(), quit.clone());
     if headless {
         let _ = daemon.tx.send(DaemonCmd::RefreshAll);
     } else {
@@ -134,7 +134,7 @@ fn main() {
 
     quit.store(true, Ordering::Relaxed);
     if state.config.stop_daemon_on_exit && !state.call.is_live() {
-        let _ = client::run_systemctl("stop");
+        let _ = client::stop_daemon(&sock);
     }
 }
 
