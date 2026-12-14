@@ -43,6 +43,15 @@ def tar_bytes(root: str, prefix: str) -> bytes:
     raw = io.BytesIO()
     with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            root_entry = tarfile.TarInfo("./")
+            root_entry.type = tarfile.DIRTYPE
+            root_entry.mode = 0o755
+            root_entry.mtime = 0
+            root_entry.uid = 0
+            root_entry.gid = 0
+            root_entry.uname = "root"
+            root_entry.gname = "root"
+            tar.addfile(root_entry)
             entries = []
 
             def walk(base: str, rel: str) -> None:
