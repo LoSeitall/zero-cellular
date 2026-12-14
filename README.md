@@ -1,8 +1,63 @@
 # Zero Cellular
 
+**English** | [简体中文](README.zh-CN.md)
+
 Standalone native 4G LTE **Phone, SMS, Mobile Data, and Modem Debug** application for **M5Stack CardputerZero** (QDC507 4G LTE module), designed and packaged according to the official [CardputerZero App Development Specification](https://cardputer.cc/#/documents/cp0-dev).
 
 Pure-Rust native application — renders directly to `/dev/fb_lcd` (320×170 RGB565) via `mmap` with FreeType-hinted system fonts (`DejaVu Sans` + `Noto Sans CJK SC Medium`) and reads the TCA8418C keyboard directly via Linux `evdev`.
+
+> **Fork build.** This branch fixes the "module always offline" startup path
+> (IPC-first daemon, tty + raw USB AT transport, verified USB/ADB setup).
+> The UI and keyboard interaction are unchanged from upstream. Prebuilt
+> `arm64` package: [v1.0.1-1 release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.1-1).
+
+## Manual installation (prebuilt `.deb`)
+
+Download `zero-cellular_1.0.1-1_arm64.deb` from the
+[v1.0.1-1 release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.1-1)
+and verify it:
+
+```sh
+sha256sum zero-cellular_1.0.1-1_arm64.deb
+# expected: 40406d66bf741e929c9a326de8100a4af31bd4457e06a99910ce4898c881100b
+```
+
+Install over ADB from a Mac/Linux host:
+
+```sh
+adb push zero-cellular_1.0.1-1_arm64.deb /tmp/
+adb shell "sudo dpkg -i /tmp/zero-cellular_1.0.1-1_arm64.deb"
+```
+
+Or over SSH:
+
+```sh
+scp zero-cellular_1.0.1-1_arm64.deb pi@cardputer:/tmp/
+ssh pi@cardputer 'sudo dpkg -i /tmp/zero-cellular_1.0.1-1_arm64.deb'
+```
+
+The package post-install script creates `/var/lib/zero-cellular`, enables
+and restarts `zero-cellular-daemon.service`, and reloads the udev rules.
+If you installed without maintainer scripts, run these once:
+
+```sh
+sudo install -d -o pi -g dialout -m 0755 /var/lib/zero-cellular
+sudo systemctl daemon-reload
+sudo systemctl enable --now zero-cellular-daemon
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=tty --subsystem-match=usb
+```
+
+Notes:
+
+- Dependencies: `libc6`, `fonts-dejavu-core`. Voice-call audio additionally
+  needs the Debian `adb` package (`sudo apt install adb`); SMS, AT
+  diagnostics and mobile data work without it.
+- A factory `2ca3:4006` module is supported: open `Dbg → 3.Setup` and run
+  the setup steps. Normal startup never writes USB/ADB configuration.
+- Uninstall with `sudo dpkg -r zero-cellular`. Runtime data (SMS DB,
+  logs, backups) stays in `/var/lib/zero-cellular`; remove it manually
+  if you really want a clean slate.
 
 ## Features
 
