@@ -15,7 +15,7 @@
 
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=${VERSION:-1.0.0}
+VERSION=${VERSION:-1.0.1}
 REVISION=${REVISION:-1}
 UI_BIN=${UI_BIN:-$ROOT/target/aarch64-unknown-linux-gnu/release/zero-cellular}
 DAEMON_BIN=${DAEMON_BIN:-$ROOT/target/aarch64-unknown-linux-gnu/release/zero-cellular-daemon}
@@ -50,7 +50,7 @@ cp "$ROOT/assets/images/zero-cellular.png" "$STAGE/usr/share/APPLaunch/share/ima
 [ -f "$ROOT/assets/images/zero-cellular_80.png" ] && cp "$ROOT/assets/images/zero-cellular_80.png" "$STAGE/usr/share/APPLaunch/share/images/"
 
 cp "$ROOT/packaging/zero-cellular-daemon.service" "$STAGE/usr/lib/systemd/system/"
-cp "$ROOT/packaging/99-zero-cellular.rules" "$STAGE/usr/lib/udev/rules.d/"
+cp "$ROOT/packaging/70-zero-cellular.rules" "$STAGE/usr/lib/udev/rules.d/"
 cp "$ROOT/packaging/51-ignore-qdc507-uac.conf" "$STAGE/usr/share/zero-cellular/"
 
 # Bundle the QDC507 ARMv7 modem-side voice runtime payload as a read-only archive
@@ -86,6 +86,10 @@ EOF
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+# The state dir is normally created by systemd StateDirectory; create it
+# here too so a daemon spawned by the UI (same user pi) can write its DB,
+# socket, backups and log even before the service has run once.
+install -d -o pi -g dialout -m 0755 /var/lib/zero-cellular 2>/dev/null || true
 systemctl daemon-reload || true
 systemctl enable zero-cellular-daemon.service || true
 systemctl restart zero-cellular-daemon.service || true
@@ -111,7 +115,11 @@ chmod 755 "$STAGE/usr/bin/zero-cellular" \
 
 mkdir -p "$OUTDIR"
 DEB="$OUTDIR/zero-cellular_${VERSION}-${REVISION}_arm64.deb"
-dpkg-deb --build --root-owner-group "$STAGE" "$DEB"
-echo "Built: $DEB"
-dpkg-deb -I "$DEB"
-dpkg-deb -c "$DEB"
+if command -v dpkg-deb >/dev/null 2>&1; then
+    dpkg-deb --build --root-owner-group "$STAGE" "$DEB"
+    echo "Built: $DEB"
+    dpkg-deb -I "$DEB"
+    dpkg-deb -c "$DEB"
+else
+    python3 "$ROOT/packaging/make-deb.py" "$STAGE" "$DEB"
+fi

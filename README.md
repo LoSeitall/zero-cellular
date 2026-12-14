@@ -46,9 +46,51 @@ cargo test
 # Cross-compile for CardputerZero (arm64)
 cargo build --release --target aarch64-unknown-linux-gnu
 
-# Package zero-cellular_1.0.0-1_arm64.deb (on arm64 Debian / dpkg-deb host)
+# Package zero-cellular_1.0.1-1_arm64.deb.
+# Uses dpkg-deb when present; otherwise packaging/make-deb.py builds the
+# same ar/tar layout on macOS without dpkg.
 ./packaging/build-deb.sh
 ```
+
+## Troubleshooting: the UI says the module is offline
+
+The daemon now binds its IPC socket immediately, even while the QDC507 is
+still enumerating, so the UI shows the real module state instead of a
+permanent "Daemon offline". It tries the kernel tty corresponding to the
+AT USB interface first and falls back to the raw USB bulk interface used
+by the field-proven DJOneHub implementation.
+
+Run the read-only probe on the device (stop the daemon first so it does
+not hold the USB interface):
+
+```sh
+sudo systemctl stop zero-cellular-daemon
+/usr/bin/zero-cellular-daemon --probe
+```
+
+The report lists the USB devices, the active configuration, every
+interface/endpoint, the selected AT interface, the tty mapping and the
+raw `ATI` / `USBCFG?` / `usbnet?` / `QADBKEY?` responses. It does not
+write any module configuration. Then check:
+
+```sh
+journalctl -u zero-cellular-daemon -b --no-pager
+sudo udevadm control --reload-rules
+sudo udevadm trigger --subsystem-match=tty --subsystem-match=usb
+```
+
+The daemon also appends its log to `/var/lib/zero-cellular/daemon.log`
+(falling back to `/tmp/zero-cellular-daemon.log`) because a daemon
+started by the UI has its stderr discarded.
+
+Voice-call audio injection additionally needs the Debian `adb` package
+(`sudo apt install adb`). SMS, AT diagnostics and mobile data work without
+it; a call without `adb` can still dial but has no module-side audio route.
+
+Normal startup never writes USB/ADB configuration. The `Dbg → Setup`
+steps remain the only place that changes the module's USB profile, and
+they now back up the original profile, read it back, verify `usbnet`,
+and roll back on failure.
 
 ## License
 

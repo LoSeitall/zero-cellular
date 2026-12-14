@@ -1,33 +1,55 @@
 //! AT command engine for the QDC507 AT port.
 //!
-//! One reader thread owns the RX side and classifies incoming lines:
-//! final results (OK / ERROR / +CME ERROR / +CMS ERROR), information
-//! responses belonging to the pending command, the CMGS "> " prompt, and
-//! unsolicited result codes (URCs), which are forwarded to the event loop
-//! even while a command is in flight.
+//! The transport is pluggable: a kernel tty (`/dev/cell-at`, ttyUSB) or the
+//! raw vendor-specific USB bulk interface selected in [`crate::usb`].  The
+//! command layer below is transport-agnostic and keeps the field-tested
+//! behaviour of the original tty implementation:
 //!
-//! Commands are strictly serialized (single-writer queue), as required by
-//! the modem: callers block on a per-command channel.
+//! * one reader thread classifies final results, information responses,
+//!   the CMGS "> " prompt and URCs;
+//! * commands are strictly serialized (the modem requires one writer);
+//! * a dead port is reopened on the next command (60 s window, enough for
+//!   a `AT+CFUN=1,1` reset / USB re-enumeration).
 
+use crate::usb;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
+use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Result of one transport read.  USB timeouts (`ETIMEDOUT`) are `NoData`,
+/// not EOF: treating them as death makes an idle modem reconnect forever.
+#[derive(Debug)]
+pub enum ReadError {
+    NoData,
+    Dead,
+    Stall,
+    Other(std::io::Error),
+}
+
+pub trait AtPort: Send {
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()>;
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ReadError>;
+    fn try_clone(&self) -> std::io::Result<Box<dyn AtPort>>;
+}
+
+pub trait AtTransport: Send + Sync {
+    /// Open a port and return it with a human-readable description.
+    fn open(&self) -> Result<(Box<dyn AtPort>, String), String>;
+    fn describe(&self) -> String;
+}
 
 #[derive(Debug, Clone)]
 pub enum Urc {
-    /// +CMTI: "<storage>",<index> — new SMS stored on the module.
     Cmti { storage: String, index: u32 },
-    /// RING — an incoming call is ringing.
     Ring,
-    /// +CLIP: "<number>",... — caller id for the ringing call.
     Clip { number: String },
-    /// NO CARRIER / BUSY / NO ANSWER / NO DIALTONE — a call attempt ended.
     CallEnded { reason: String },
-    /// Any other unsolicited line, verbatim.
     Other(String),
 }
 
@@ -35,9 +57,9 @@ pub enum Urc {
 pub enum AtError {
     Io(std::io::Error),
     Timeout,
-    /// Modem answered ERROR / +CME ERROR / +CMS ERROR; payload is the line.
     ModemError(String),
     Closed,
+    Transport(String),
 }
 
 impl std::fmt::Display for AtError {
@@ -47,6 +69,7 @@ impl std::fmt::Display for AtError {
             AtError::Timeout => write!(f, "timeout"),
             AtError::ModemError(s) => write!(f, "modem: {}", s),
             AtError::Closed => write!(f, "closed"),
+            AtError::Transport(s) => write!(f, "transport: {}", s),
         }
     }
 }
@@ -68,28 +91,17 @@ enum Slot {
 struct Shared {
     slot: Mutex<Slot>,
     urc_tx: Sender<Urc>,
-    /// Set when the current port generation is known dead (reader EOF /
-    /// error storm, write failure, repeated timeouts). The next command
-    /// reopens the port instead of talking to a corpse — the module's
-    /// USB re-enumerates from time to time (observed live: the AT tty
-    /// moved from ttyUSB2 to ttyUSB3 mid-evening) and the old fd never
-    /// recovers on its own.
-    dead: std::sync::atomic::AtomicBool,
-    /// Bumped on every successful reopen; only the reader of the
-    /// current generation may declare the port dead.
-    generation: std::sync::atomic::AtomicU64,
-    /// Consecutive command timeouts on the current generation.
-    timeouts: std::sync::atomic::AtomicU64,
+    dead: AtomicBool,
+    generation: AtomicU64,
+    timeouts: AtomicU64,
+    stop: AtomicBool,
 }
 
-/// Prefixes that are always unsolicited, even mid-command.
 const URC_PREFIXES: &[&str] = &[
     "+CMTI:", "+CMT:", "RING", "+CLIP:", "+CRING:", "+QIND:", "NO CARRIER", "BUSY", "NO ANSWER",
     "NO DIALTONE", "+QINDCALL:",
 ];
 
-/// Prefixes that are solicited responses to a pending query command
-/// (AT+CEREG? etc.) but unsolicited when no command is waiting.
 const QUERYABLE_PREFIXES: &[&str] = &["+CREG:", "+CEREG:", "+CGREG:"];
 
 fn is_urc(line: &str) -> bool {
@@ -115,8 +127,6 @@ fn classify_urc(line: &str) -> Urc {
         return Urc::Ring;
     }
     if let Some(rest) = line.strip_prefix("+CLIP:") {
-        // +CLIP: "<number>",<type>,"",0,"",0 — the number is the first
-        // quoted field; it may be empty for withheld callers.
         if let Some(start) = rest.find('"') {
             if let Some(end) = rest[start + 1..].find('"') {
                 return Urc::Clip {
@@ -133,7 +143,6 @@ fn classify_urc(line: &str) -> Urc {
         _ => {}
     }
     if let Some(rest) = line.strip_prefix("+CMTI:") {
-        // +CMTI: "ME",3
         let parts: Vec<&str> = rest.split(',').collect();
         if parts.len() == 2 {
             let storage = parts[0].trim().trim_matches('"').to_string();
@@ -145,22 +154,26 @@ fn classify_urc(line: &str) -> Urc {
     Urc::Other(line.to_string())
 }
 
-fn reader_loop(mut rx: File, shared: Arc<Shared>, gen: u64) {
+fn fail_waiting(shared: &Shared) {
+    let mut slot = shared.slot.lock().unwrap();
+    if let Slot::Waiting { reply, .. } = std::mem::replace(&mut *slot, Slot::Idle) {
+        let _ = reply.send(Err(AtError::Closed));
+    }
+}
+
+fn reader_loop(mut rx: Box<dyn AtPort>, shared: Arc<Shared>, gen: u64) {
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 1024];
     let mut read_errors: u32 = 0;
     loop {
+        if shared.stop.load(Ordering::SeqCst) || shared.generation.load(Ordering::SeqCst) != gen {
+            return;
+        }
         match rx.read(&mut chunk) {
             Ok(0) => {
-                // Port closed (module unplugged / reset / USB
-                // re-enumeration). Fail pending work and mark the port
-                // dead so the next command reopens it.
-                if shared.generation.load(std::sync::atomic::Ordering::SeqCst) == gen {
-                    shared.dead.store(true, std::sync::atomic::Ordering::SeqCst);
-                }
-                let mut slot = shared.slot.lock().unwrap();
-                if let Slot::Waiting { reply, .. } = std::mem::replace(&mut *slot, Slot::Idle) {
-                    let _ = reply.send(Err(AtError::Closed));
+                if shared.generation.load(Ordering::SeqCst) == gen {
+                    shared.dead.store(true, Ordering::SeqCst);
+                    fail_waiting(&shared);
                 }
                 return;
             }
@@ -168,7 +181,6 @@ fn reader_loop(mut rx: File, shared: Arc<Shared>, gen: u64) {
                 read_errors = 0;
                 buf.extend_from_slice(&chunk[..n]);
                 loop {
-                    // CMGS prompt: "\r\n> " arrives with no trailing newline.
                     if buf.ends_with(b"> ") {
                         let mut slot = shared.slot.lock().unwrap();
                         if let Slot::Waiting {
@@ -204,8 +216,6 @@ fn reader_loop(mut rx: File, shared: Arc<Shared>, gen: u64) {
                         continue;
                     }
                     if is_queryable(&line) {
-                        // Response to a pending query if one is waiting,
-                        // otherwise a genuine registration update.
                         let mut slot = shared.slot.lock().unwrap();
                         if let Slot::Waiting { lines, .. } = &mut *slot {
                             lines.push(line);
@@ -235,138 +245,340 @@ fn reader_loop(mut rx: File, shared: Arc<Shared>, gen: u64) {
                     }
                 }
             }
-            Err(_) => {
-                // A disconnected tty reads as an endless error storm
-                // rather than EOF; after ~1 s of it, call the port dead.
+            Err(ReadError::NoData) | Err(ReadError::Stall) => {
+                // Healthy but silent (or a recovered USB stall): do not
+                // count this as a read error.
+                read_errors = 0;
+            }
+            Err(ReadError::Dead) => {
+                if shared.generation.load(Ordering::SeqCst) == gen {
+                    shared.dead.store(true, Ordering::SeqCst);
+                    fail_waiting(&shared);
+                }
+                return;
+            }
+            Err(ReadError::Other(e)) => {
                 read_errors += 1;
                 if read_errors >= 20 {
-                    if shared.generation.load(std::sync::atomic::Ordering::SeqCst) == gen {
-                        shared.dead.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    let mut slot = shared.slot.lock().unwrap();
-                    if let Slot::Waiting { reply, .. } = std::mem::replace(&mut *slot, Slot::Idle) {
-                        let _ = reply.send(Err(AtError::Closed));
+                    if shared.generation.load(Ordering::SeqCst) == gen {
+                        shared.dead.store(true, Ordering::SeqCst);
+                        fail_waiting(&shared);
                     }
                     return;
                 }
+                eprintln!("[celld] AT read error: {}", e);
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
     }
 }
 
-/// Configure the tty: 115200 8N1, raw, CLOCAL (ignore carrier detect).
 fn configure_tty(file: &File) {
     unsafe {
         let fd = file.as_raw_fd();
         let mut tio: libc::termios = std::mem::zeroed();
-        libc::tcgetattr(fd, &mut tio);
+        if libc::tcgetattr(fd, &mut tio) != 0 {
+            return;
+        }
         tio.c_iflag = 0;
         tio.c_oflag = 0;
         tio.c_lflag = 0;
         tio.c_cflag = libc::B115200 | libc::CS8 | libc::CREAD | libc::CLOCAL;
-        // Blocking read: at least 1 byte. (VMIN=0/VTIME>0 would make
-        // read() return 0 on idle timeouts, masquerading as EOF.)
         tio.c_cc[libc::VMIN] = 1;
         tio.c_cc[libc::VTIME] = 0;
-        libc::tcsetattr(fd, libc::TCSANOW, &tio);
+        let _ = libc::tcsetattr(fd, libc::TCSANOW, &tio);
         let flags = libc::fcntl(fd, libc::F_GETFL);
-        libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
     }
 }
 
-pub struct At {
-    tx: Mutex<File>,
-    shared: Arc<Shared>,
-    /// Serializes whole commands (incl. the two phases of CMGS).
-    session: Mutex<()>,
-    path: String,
+pub struct TtyPort {
+    file: File,
 }
 
-impl At {
-    fn open_port(path: &str) -> std::io::Result<(File, File)> {
-        let port = OpenOptions::new()
+impl TtyPort {
+    fn open(path: &str) -> std::io::Result<TtyPort> {
+        let file = OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
             .open(path)?;
-        configure_tty(&port);
-        let rx = port.try_clone()?;
-        Ok((port, rx))
+        configure_tty(&file);
+        Ok(TtyPort { file })
+    }
+}
+
+impl AtPort for TtyPort {
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.file.write_all(data)?;
+        self.file.flush()
     }
 
-    /// Open the AT port and spawn the reader thread.
-    /// Returns the At handle plus the URC receiver for the event loop.
-    pub fn open(path: &str) -> std::io::Result<(At, Receiver<Urc>)> {
-        let (port, rx) = Self::open_port(path)?;
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, ReadError> {
+        // poll() before the blocking VMIN=1 read so the reader thread can
+        // notice At::drop / a generation change even on an idle tty.
+        let mut pfd = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 500) };
+        if rc == 0 {
+            return Err(ReadError::NoData);
+        }
+        if rc < 0 {
+            return Err(ReadError::Other(std::io::Error::last_os_error()));
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(ReadError::Dead);
+        }
+        match self.file.read(buf) {
+            Ok(n) => Ok(n),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                Err(ReadError::NoData)
+            }
+            Err(e) => Err(ReadError::Other(e)),
+        }
+    }
+
+    fn try_clone(&self) -> std::io::Result<Box<dyn AtPort>> {
+        Ok(Box::new(TtyPort {
+            file: self.file.try_clone()?,
+        }))
+    }
+}
+
+pub struct TtyTransport {
+    pub path: String,
+}
+
+impl AtTransport for TtyTransport {
+    fn open(&self) -> Result<(Box<dyn AtPort>, String), String> {
+        let port = TtyPort::open(&self.path).map_err(|e| format!("{}: {}", self.path, e))?;
+        Ok((Box::new(port), format!("tty {}", self.path)))
+    }
+
+    fn describe(&self) -> String {
+        format!("tty {}", self.path)
+    }
+}
+
+/// Tries the preferred tty, then every tty whose sysfs interface number
+/// matches the AT interface, then the raw USB bulk interface.  Each
+/// candidate is verified with a real `ATI` before it is accepted, so a
+/// wrong tty (DM/DIAG) cannot win.
+pub struct AutoTransport {
+    preferred: Option<String>,
+}
+
+impl AutoTransport {
+    pub fn new(preferred: Option<String>) -> AutoTransport {
+        AutoTransport { preferred }
+    }
+
+    fn candidates(&self) -> Vec<Box<dyn AtTransport>> {
+        let mut out: Vec<Box<dyn AtTransport>> = Vec::new();
+        let mut seen_tty: Vec<String> = Vec::new();
+        if let Some(p) = &self.preferred {
+            if Path::new(p).exists() && !seen_tty.contains(p) {
+                seen_tty.push(p.clone());
+                out.push(Box::new(TtyTransport { path: p.clone() }));
+            }
+        }
+        for ap in usb::discover_at_paths() {
+            if let Some(tty) = ap.tty {
+                let s = tty.display().to_string();
+                if !seen_tty.contains(&s) {
+                    seen_tty.push(s.clone());
+                    out.push(Box::new(TtyTransport { path: s }));
+                }
+            }
+            out.push(Box::new(usb::UsbTransport {
+                device: ap.device,
+                selection: ap.selection,
+            }));
+        }
+        out
+    }
+}
+
+impl AtTransport for AutoTransport {
+    fn open(&self) -> Result<(Box<dyn AtPort>, String), String> {
+        let mut errors = Vec::new();
+        for candidate in self.candidates() {
+            match candidate.open() {
+                Ok((mut port, desc)) => match probe_port(&mut *port, Duration::from_secs(2)) {
+                    Ok(()) => return Ok((port, desc)),
+                    Err(e) => errors.push(format!("{}: {}", desc, e)),
+                },
+                Err(e) => errors.push(format!("{}: {}", candidate.describe(), e)),
+            }
+        }
+        if errors.is_empty() {
+            Err("no QDC507 AT interface (no tty and no matching USB device)".into())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn describe(&self) -> String {
+        "auto".into()
+    }
+}
+
+/// Send `ATI` and wait for the QDC507 identity plus a final `OK`.
+pub fn probe_port(port: &mut dyn AtPort, timeout: Duration) -> Result<(), String> {
+    port.write_all(b"ATI\r").map_err(|e| format!("write ATI: {}", e))?;
+    let deadline = Instant::now() + timeout;
+    let mut data: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 512];
+    loop {
+        match port.read(&mut buf) {
+            Ok(0) => return Err("port closed during ATI".into()),
+            Ok(n) => {
+                data.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&data);
+                if text.contains("QDC507") && text.contains("OK") {
+                    return Ok(());
+                }
+            }
+            Err(ReadError::NoData) | Err(ReadError::Stall) => {}
+            Err(ReadError::Dead) => return Err("port died during ATI".into()),
+            Err(ReadError::Other(e)) => return Err(format!("ATI read: {}", e)),
+        }
+        if Instant::now() >= deadline {
+            let text = String::from_utf8_lossy(&data);
+            return Err(format!(
+                "ATI timeout ({} bytes: {:?})",
+                data.len(),
+                text.trim()
+            ));
+        }
+    }
+}
+
+pub struct At {
+    tx: Mutex<Box<dyn AtPort>>,
+    shared: Arc<Shared>,
+    session: Mutex<()>,
+    transport: Box<dyn AtTransport>,
+    describe: Mutex<String>,
+}
+
+impl Drop for At {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl At {
+    pub fn open(transport: Box<dyn AtTransport>) -> Result<(At, Receiver<Urc>), String> {
+        let (port, desc) = transport.open()?;
+        Self::from_port(port, transport, desc)
+    }
+
+    fn from_port(
+        port: Box<dyn AtPort>,
+        transport: Box<dyn AtTransport>,
+        desc: String,
+    ) -> Result<(At, Receiver<Urc>), String> {
+        let rx = port
+            .try_clone()
+            .map_err(|e| format!("clone AT port: {}", e))?;
         let (urc_tx, urc_rx) = channel::<Urc>();
         let shared = Arc::new(Shared {
             slot: Mutex::new(Slot::Idle),
             urc_tx,
-            dead: std::sync::atomic::AtomicBool::new(false),
-            generation: std::sync::atomic::AtomicU64::new(0),
-            timeouts: std::sync::atomic::AtomicU64::new(0),
+            dead: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            stop: AtomicBool::new(false),
         });
         let shared2 = shared.clone();
         std::thread::Builder::new()
             .name("at-reader".into())
-            .spawn(move || reader_loop(rx, shared2, 0))?;
+            .spawn(move || reader_loop(rx, shared2, 0))
+            .map_err(|e| format!("spawn at-reader: {}", e))?;
         Ok((
             At {
                 tx: Mutex::new(port),
                 shared,
                 session: Mutex::new(()),
-                path: path.to_string(),
+                transport,
+                describe: Mutex::new(desc),
             },
             urc_rx,
         ))
     }
 
-    /// How many times the port has been reopened since startup. The
-    /// event loop watches this to re-run module init after a reopen
-    /// (a fresh AT session loses ATE0/CNMI/CLIP settings).
-    pub fn reopen_count(&self) -> u64 {
-        self.shared.generation.load(std::sync::atomic::Ordering::SeqCst)
+    pub fn describe(&self) -> String {
+        self.describe.lock().unwrap().clone()
     }
 
-    /// If the port is known dead, reopen it (waiting up to ~25 s for
-    /// the module to re-enumerate) and spawn a fresh reader on the
-    /// same shared state, so URC subscribers never notice the swap.
+    pub fn mark_dead(&self) {
+        self.shared.dead.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_dead(&self) -> bool {
+        self.shared.dead.load(Ordering::SeqCst)
+    }
+
+    pub fn reopen_count(&self) -> u64 {
+        self.shared.generation.load(Ordering::SeqCst)
+    }
+
+    #[allow(unused_assignments)]
     fn ensure_alive(&self) -> Result<(), AtError> {
-        use std::sync::atomic::Ordering;
         if !self.shared.dead.load(Ordering::SeqCst) {
             return Ok(());
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut last = String::new();
         loop {
-            match Self::open_port(&self.path) {
-                Ok((port, rx)) => {
+            match self.transport.open() {
+                Ok((port, desc)) => {
+                    let rx = match port.try_clone() {
+                        Ok(rx) => rx,
+                        Err(e) => {
+                            last = format!("clone reopened port: {}", e);
+                            std::thread::sleep(Duration::from_secs(1));
+                            continue;
+                        }
+                    };
                     let gen = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    self.shared.stop.store(false, Ordering::SeqCst);
                     *self.tx.lock().unwrap() = port;
+                    *self.describe.lock().unwrap() = desc.clone();
                     let shared2 = self.shared.clone();
-                    let spawned = std::thread::Builder::new()
+                    if std::thread::Builder::new()
                         .name("at-reader".into())
-                        .spawn(move || reader_loop(rx, shared2, gen));
-                    if spawned.is_ok() {
-                        self.shared.timeouts.store(0, Ordering::SeqCst);
-                        self.shared.dead.store(false, Ordering::SeqCst);
-                        eprintln!("[celld] AT port reopened: {}", self.path);
-                        return Ok(());
+                        .spawn(move || reader_loop(rx, shared2, gen))
+                        .is_err()
+                    {
+                        last = "spawn at-reader failed".into();
+                        std::thread::sleep(Duration::from_secs(1));
+                        continue;
                     }
+                    self.shared.timeouts.store(0, Ordering::SeqCst);
+                    self.shared.dead.store(false, Ordering::SeqCst);
+                    eprintln!("[celld] AT port reopened: {}", desc);
+                    return Ok(());
                 }
-                Err(_) => {}
+                Err(e) => last = e,
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(AtError::Closed);
+            if Instant::now() >= deadline {
+                return Err(AtError::Transport(last));
             }
             std::thread::sleep(Duration::from_secs(1));
         }
     }
 
     fn note_timeout(&self) {
-        use std::sync::atomic::Ordering;
-        // Three silent commands in a row: the session is wedged even
-        // if the fd looks open. Reopen on the next command.
         if self.shared.timeouts.fetch_add(1, Ordering::SeqCst) + 1 >= 3 {
             self.shared.dead.store(true, Ordering::SeqCst);
             self.shared.timeouts.store(0, Ordering::SeqCst);
@@ -399,18 +611,15 @@ impl At {
 
     fn write_raw(&self, data: &[u8]) -> Result<(), AtError> {
         let mut tx = self.tx.lock().unwrap();
-        let res = tx.write_all(data).and_then(|_| tx.flush());
-        match res {
+        match tx.write_all(data) {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.shared.dead.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.shared.dead.store(true, Ordering::SeqCst);
                 Err(AtError::Io(e))
             }
         }
     }
 
-    /// Run a simple AT command; returns its information lines (final OK
-    /// stripped, command echo dropped).
     pub fn cmd(&self, command: &str, timeout: Duration) -> CmdResult {
         let _guard = self.session.lock().unwrap();
         self.ensure_alive()?;
@@ -418,7 +627,7 @@ impl At {
         self.write_raw(format!("{}\r", command).as_bytes())?;
         match reply_rx.recv_timeout(timeout) {
             Ok(res) => {
-                self.shared.timeouts.store(0, std::sync::atomic::Ordering::SeqCst);
+                self.shared.timeouts.store(0, Ordering::SeqCst);
                 res.map(|lines| lines.into_iter().filter(|l| l != command).collect())
             }
             Err(_) => {
@@ -429,8 +638,6 @@ impl At {
         }
     }
 
-    /// Run a prompt-style command (AT+CMGS): wait for "> ", write the
-    /// payload (PDU hex + Ctrl-Z), then collect the final result.
     pub fn cmd_prompt(&self, command: &str, payload: &[u8], timeout: Duration) -> CmdResult {
         let _guard = self.session.lock().unwrap();
         self.ensure_alive()?;
@@ -455,5 +662,58 @@ impl At {
                 Err(AtError::Timeout)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MockPort {
+        responses: Vec<u8>,
+        writes: Vec<u8>,
+        pos: usize,
+    }
+
+    impl AtPort for MockPort {
+        fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+            self.writes.extend_from_slice(data);
+            Ok(())
+        }
+
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, ReadError> {
+            if self.pos >= self.responses.len() {
+                return Err(ReadError::NoData);
+            }
+            let n = (self.responses.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.responses[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn try_clone(&self) -> std::io::Result<Box<dyn AtPort>> {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "mock"))
+        }
+    }
+
+    #[test]
+    fn probe_requires_identity_and_final_ok() {
+        let mut p = MockPort {
+            responses: b"ATI\r\r\nQDC507\r\n\r\nOK\r\n".to_vec(),
+            writes: Vec::new(),
+            pos: 0,
+        };
+        probe_port(&mut p, Duration::from_secs(1)).unwrap();
+        assert_eq!(p.writes, b"ATI\r");
+    }
+
+    #[test]
+    fn probe_rejects_other_modem() {
+        let mut p = MockPort {
+            responses: b"ATI\r\r\nEC25\r\n\r\nOK\r\n".to_vec(),
+            writes: Vec::new(),
+            pos: 0,
+        };
+        assert!(probe_port(&mut p, Duration::from_secs(1)).is_err());
     }
 }
