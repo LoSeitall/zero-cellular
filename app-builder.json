@@ -1,7 +1,7 @@
 {
   "app_name": "Zero Cellular",
   "package_name": "zero-cellular",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "bin_name": "zero-cellular",
   "description": "Standalone 4G LTE Phone, SMS, and Mobile Data app for CardputerZero",
   "store": {

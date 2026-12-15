@@ -15,7 +15,7 @@
 
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-VERSION=${VERSION:-1.0.1}
+VERSION=${VERSION:-1.0.2}
 REVISION=${REVISION:-1}
 UI_BIN=${UI_BIN:-$ROOT/target/aarch64-unknown-linux-gnu/release/zero-cellular}
 DAEMON_BIN=${DAEMON_BIN:-$ROOT/target/aarch64-unknown-linux-gnu/release/zero-cellular-daemon}

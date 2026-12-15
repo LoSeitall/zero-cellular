@@ -1,3 +1,4 @@
+mod agent;
 mod at;
 mod ipc;
 mod md5crypt;
@@ -10,6 +11,7 @@ mod voice;
 use at::{At, AtError, AutoTransport, Urc};
 use ipc::{IpcServer, Job};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -405,7 +407,7 @@ fn check_adb_online() -> bool {
 
 /// Run a command with a hard timeout; returns its output when it finished.
 /// Used only for short diagnostic probes (never for AT/voice streaming).
-fn run_output(prog: &str, args: &[&str], timeout: Duration) -> Option<std::process::Output> {
+pub(crate) fn run_output(prog: &str, args: &[&str], timeout: Duration) -> Option<std::process::Output> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(prog)
         .args(args)
@@ -1735,6 +1737,16 @@ struct Offline {
     iface: String,
     last_error: Arc<Mutex<String>>,
     stop_pending: bool,
+    ipc: IpcServer,
+    agent: agent::Agent,
+    agent_cache: Vec<Value>,
+    agent_seen: HashSet<String>,
+    agent_seen_init: bool,
+    agent_status: Option<Value>,
+    last_status: String,
+    last_agent_poll: Instant,
+    agent_retry_after: Instant,
+    agent_last_error: String,
 }
 
 impl Offline {
@@ -1745,13 +1757,169 @@ impl Offline {
             .unwrap_or_else(|_| "unknown".into())
     }
 
+    /// Prefer the DJOneHub agent's telemetry when it is reachable (mobile /
+    /// CardDock mode has no AT transport but the agent still knows the radio).
+    fn modem_status(&mut self) -> Value {
+        if let Ok(v) = self.agent.status() {
+            let st = agent::agent_status_json(&v);
+            self.last_status = st.to_string();
+            self.agent_status = Some(v);
+            return st;
+        }
+        if let Some(v) = &self.agent_status {
+            return agent::agent_status_json(v);
+        }
+        offline_status()
+    }
+
+    fn refresh_agent_cache(&mut self) {
+        match self.agent.list_sms() {
+            Ok(list) => {
+                self.agent_cache = list.iter().map(agent::agent_sms_json).collect();
+                self.agent_seen = agent::seen_ids(&list);
+                self.agent_seen_init = true;
+                self.agent_last_error.clear();
+            }
+            Err(e) => {
+                if e != self.agent_last_error {
+                    log(&format!("agent sms unavailable: {}", e));
+                    self.agent_last_error = e;
+                }
+            }
+        }
+    }
+
+    fn sms_list(&mut self, limit: i64, offset: i64) -> Result<Value, String> {
+        self.refresh_agent_cache();
+        let mut vals = self.agent_cache.clone();
+        if let Some(store) = &self.store {
+            let want = (limit.max(1) + offset.max(0) + 200).min(4000);
+            if let Ok(msgs) = store.list_messages(want, 0) {
+                vals.extend(msgs.iter().map(|m| json!(m)));
+            }
+        }
+        vals.sort_by(|a, b| {
+            b.get("ts")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .cmp(&a.get("ts").and_then(|v| v.as_i64()).unwrap_or(0))
+        });
+        let limit = limit.max(1) as usize;
+        let offset = offset.max(0) as usize;
+        let out: Vec<Value> = vals.into_iter().skip(offset).take(limit).collect();
+        Ok(json!({"messages": out}))
+    }
+
+    fn sms_send(&mut self, to: &str, text: &str) -> Result<Value, String> {
+        if to.trim().is_empty() || text.is_empty() {
+            return Err("recipient and message are required".into());
+        }
+        self.agent.send_sms(to, text)?;
+        self.agent_last_error.clear();
+        let id = match &self.store {
+            Some(store) => store
+                .insert_message("out", to, text, now_unix(), "sent")
+                .map_err(|e| e.to_string())?,
+            None => -1,
+        };
+        self.ipc.broadcast(
+            "sms.sent",
+            &json!({"id": id, "address": to, "body": text}),
+        );
+        Ok(json!({"id": id, "parts": 1}))
+    }
+
+    fn sms_delete_thread(&mut self, address: &str) -> Result<Value, String> {
+        let ids: Vec<String> = self
+            .agent_cache
+            .iter()
+            .filter(|v| v.get("address").and_then(|x| x.as_str()) == Some(address))
+            .filter_map(|v| v.get("delivery_id").and_then(|x| x.as_str()).map(|s| s.to_string()))
+            .collect();
+        let mut agent_err = None;
+        if !ids.is_empty() {
+            if let Err(e) = self.agent.ack(&ids) {
+                agent_err = Some(e);
+            }
+        }
+        let deleted = match &self.store {
+            Some(store) => store.delete_messages_by_address(address).unwrap_or(0),
+            None => 0,
+        };
+        self.agent_cache
+            .retain(|v| v.get("address").and_then(|x| x.as_str()) != Some(address));
+        if let Some(e) = agent_err {
+            return Err(format!("agent ack failed: {}", e));
+        }
+        Ok(json!({"deleted": deleted}))
+    }
+
+    fn poll_agent(&mut self) {
+        let now = Instant::now();
+        if now < self.agent_retry_after || now.duration_since(self.last_agent_poll) < Duration::from_secs(5)
+        {
+            return;
+        }
+        self.last_agent_poll = now;
+
+        let prev_seen = self.agent_seen.clone();
+        let seen_init = self.agent_seen_init;
+        match self.agent.list_sms() {
+            Ok(list) => {
+                let mut fresh = Vec::new();
+                for s in &list {
+                    if !prev_seen.contains(&s.delivery_id) {
+                        fresh.push(s.clone());
+                    }
+                }
+                self.agent_seen = agent::seen_ids(&list);
+                self.agent_seen_init = true;
+                self.agent_cache = list.iter().map(agent::agent_sms_json).collect();
+                self.agent_last_error.clear();
+                if seen_init {
+                    for s in fresh {
+                        self.ipc.broadcast(
+                            "sms.received",
+                            &json!({"address": s.sender, "body": s.content}),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                if e != self.agent_last_error {
+                    log(&format!("agent poll failed: {}", e));
+                    self.agent_last_error = e;
+                }
+                self.agent_retry_after = now + Duration::from_secs(15);
+                return;
+            }
+        }
+
+        if let Ok(v) = self.agent.status() {
+            let st = agent::agent_status_json(&v);
+            let s = st.to_string();
+            if s != self.last_status {
+                self.last_status = s;
+                self.agent_status = Some(v);
+                self.ipc.broadcast("status", &st);
+            }
+        }
+    }
+
     fn handle_job(&mut self, job: Job) {
         let s = |params: &Value, key: &str, default: i64| {
             params.get(key).and_then(|v| v.as_i64()).unwrap_or(default)
         };
+        let text = |params: &Value, key: &str| {
+            params
+                .get(key)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
         let result = match job.method.as_str() {
             "ping" => Ok(json!({"pong": true})),
-            "status" => Ok(offline_status()),
+            "status" => Ok(self.modem_status()),
             "net.info" => Ok(net_info_offline(&self.iface)),
             "call.state" => Ok(json!({"phase": "idle"})),
             "call.list" => {
@@ -1768,13 +1936,31 @@ impl Offline {
             "sms.list" => {
                 let limit = s(&job.params, "limit", 50);
                 let offset = s(&job.params, "offset", 0);
+                self.sms_list(limit, offset)
+            }
+            "sms.send" => {
+                let to = text(&job.params, "to");
+                let body = text(&job.params, "text");
+                self.sms_send(&to, &body)
+            }
+            "sms.delete_address" => {
+                let address = text(&job.params, "address");
+                self.sms_delete_thread(&address)
+            }
+            "sms.delete" => {
+                let id = s(&job.params, "id", -1);
                 match self.store.as_ref() {
-                    Some(store) => match store.list_messages(limit, offset) {
-                        Ok(msgs) => Ok(json!({"messages": serde_json::to_value(msgs).unwrap()})),
-                        Err(e) => Err(e.to_string()),
-                    },
+                    Some(store) => store
+                        .delete_message(id)
+                        .map(|deleted| json!({"deleted": deleted}))
+                        .map_err(|e| e.to_string()),
                     None => Err("store unavailable".into()),
                 }
+            }
+            "sms.sweep" => {
+                let _ = self.agent.refresh();
+                self.refresh_agent_cache();
+                Ok(json!({"swept": true}))
             }
             "voice.status" => Ok(json!({
                 "drivers_loaded": false,
@@ -1940,6 +2126,11 @@ fn main() {
         probe_main();
         return;
     }
+    if args.iter().any(|a| a == "--agent-probe") {
+        let a = agent::Agent::new(17575, 7575);
+        print!("{}", agent::probe_text(&a));
+        return;
+    }
     // ---- daemon ----
     let device = arg_value(&args, "--device").unwrap_or_else(|| "/dev/cell-at".into());
     let sock = arg_value(&args, "--sock")
@@ -2021,6 +2212,16 @@ fn main() {
         iface: iface.clone(),
         last_error,
         stop_pending: false,
+        ipc: ipc.clone(),
+        agent: agent::Agent::new(17575, 7575),
+        agent_cache: Vec::new(),
+        agent_seen: HashSet::new(),
+        agent_seen_init: false,
+        agent_status: None,
+        last_status: String::new(),
+        last_agent_poll: Instant::now() - Duration::from_secs(10),
+        agent_retry_after: Instant::now(),
+        agent_last_error: String::new(),
     });
     log("daemon ready (waiting for modem)");
 
@@ -2066,7 +2267,7 @@ fn main() {
                     engine = Engine::Online(daemon);
                 }
                 Ev::Tick => {}
-                Ev::TickFast => {}
+                Ev::TickFast => off.poll_agent(),
                 Ev::Urc(_) => {}
             },
             Engine::Online(daemon) => match ev {

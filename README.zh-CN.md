@@ -6,29 +6,29 @@
 
 纯 Rust 原生应用：通过 `mmap` 直接渲染 `/dev/fb_lcd`（320×170 RGB565），使用 FreeType 微调的系统字体（`DejaVu Sans` + `Noto Sans CJK SC Medium`），并通过 Linux `evdev` 直接读取 TCA8418C 键盘。
 
-> **本仓库是修复分支。** 主要修复“模块一直离线”的启动路径：daemon 优先建立 IPC、AT 支持 tty + raw USB 回退、USB/ADB 配置回读与回滚。**UI 与键盘交互与上游保持一致**。预编译 `arm64` 安装包见 [v1.0.1-1 Release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.1-1)。
+> **本仓库是修复分支。** 主要修复“模块一直离线”的启动路径：daemon 优先建立 IPC、AT 支持 tty + raw USB 回退、USB/ADB 配置回读与回滚。**UI 与键盘交互与上游保持一致**。预编译 `arm64` 安装包见 [v1.0.2-1 Release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.2-1)。
 
 ## 手动安装（预编译 `.deb`）
 
-从 [v1.0.1-1 Release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.1-1) 下载 `zero-cellular_1.0.1-1_arm64.deb`，先校验：
+从 [v1.0.2-1 Release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.2-1) 下载 `zero-cellular_1.0.2-1_arm64.deb`，先校验：
 
 ```sh
-sha256sum zero-cellular_1.0.1-1_arm64.deb
-# 预期：40406d66bf741e929c9a326de8100a4af31bd4457e06a99910ce4898c881100b
+sha256sum zero-cellular_1.0.2-1_arm64.deb
+# SHA-256 见 v1.0.2-1 Release notes
 ```
 
 在 Mac/Linux 主机上通过 ADB 推送安装：
 
 ```sh
-adb push zero-cellular_1.0.1-1_arm64.deb /tmp/
-adb shell "sudo dpkg -i /tmp/zero-cellular_1.0.1-1_arm64.deb"
+adb push zero-cellular_1.0.2-1_arm64.deb /tmp/
+adb shell "sudo dpkg -i /tmp/zero-cellular_1.0.2-1_arm64.deb"
 ```
 
 或通过 SSH：
 
 ```sh
-scp zero-cellular_1.0.1-1_arm64.deb pi@cardputer:/tmp/
-ssh pi@cardputer 'sudo dpkg -i /tmp/zero-cellular_1.0.1-1_arm64.deb'
+scp zero-cellular_1.0.2-1_arm64.deb pi@cardputer:/tmp/
+ssh pi@cardputer 'sudo dpkg -i /tmp/zero-cellular_1.0.2-1_arm64.deb'
 ```
 
 安装包的 postinst 会自动：
@@ -52,6 +52,35 @@ sudo udevadm trigger --subsystem-match=tty --subsystem-match=usb
 - 依赖：`libc6`、`fonts-dejavu-core`。语音通话额外需要 Debian 的 `adb` 包（`sudo apt install adb`）；短信、AT 诊断、移动数据不依赖它。
 - 出厂 `2ca3:4006` 模块同样支持：打开 `Dbg → 3.Setup`，按步骤执行初始化。**正常启动不会写 USB/ADB 配置**。
 - 卸载：`sudo dpkg -r zero-cellular`。短信数据库、日志、备份仍保留在 `/var/lib/zero-cellular`；需要彻底清理时手动 `sudo rm -rf /var/lib/zero-cellular`。
+
+## CardDock / mobile 模式下的短信（走 DJOneHub agent）
+
+部分 QDC507 模块会保持在 DJOneHub 的 **mobile（iPhone / iPad）** USB 配置
+（`diag,ecm,ffs,usb_mbim`）。这个配置没有 USB serial AT 接口，所以基于 AT 的
+路径无法启动；但模块上的 DJOneHub agent 仍在运行，并通过 HTTP 提供短信/状态。
+
+AT 不可用时，`zero-cellular-daemon` 会自动改用 agent：
+
+- 在 CardputerZero 上执行 `adb forward tcp:17575 tcp:7575`；
+- 短信页（`sms.list`、`sms.send`、`sms.delete_address`、实时接收）走
+  `/api/sms` 与 `/api/sms/ack`；
+- 顶栏的运营商/频段/信号来自 `/api/status`。
+
+要求：
+
+- CardputerZero 上安装 Debian 的 `adb` 包（`sudo apt install adb`）；
+- 模块处于 mobile 模式且 ADB 接口在线（本包的 udev 规则已给守护进程权限）；
+- 不需要、也不要启用 ECM 网卡服务。
+
+诊断（只读）：
+
+```sh
+/usr/bin/zero-cellular-daemon --agent-probe
+```
+
+它会打印 agent health、模块状态和短信数量。**通话/VoLTE 音频仍然需要手机
+target 配置（`2c7c:0125` + UAC）；短信、会话和信号在 mobile 模式下无需改模块
+即可使用。**
 
 ## 功能
 
@@ -95,7 +124,7 @@ cargo test
 # 为 CardputerZero 交叉编译（arm64）
 cargo build --release --target aarch64-unknown-linux-gnu
 
-# 打包 zero-cellular_1.0.1-1_arm64.deb。
+# 打包 zero-cellular_1.0.2-1_arm64.deb。
 # 有 dpkg-deb 时直接使用；没有时 packaging/make-deb.py 会在 macOS 上
 # 生成相同的 ar/tar 结构。
 ./packaging/build-deb.sh

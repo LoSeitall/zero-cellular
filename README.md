@@ -9,31 +9,31 @@ Pure-Rust native application — renders directly to `/dev/fb_lcd` (320×170 RGB
 > **Fork build.** This branch fixes the "module always offline" startup path
 > (IPC-first daemon, tty + raw USB AT transport, verified USB/ADB setup).
 > The UI and keyboard interaction are unchanged from upstream. Prebuilt
-> `arm64` package: [v1.0.1-1 release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.1-1).
+> `arm64` package: [v1.0.2-1 release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.2-1).
 
 ## Manual installation (prebuilt `.deb`)
 
-Download `zero-cellular_1.0.1-1_arm64.deb` from the
-[v1.0.1-1 release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.1-1)
+Download `zero-cellular_1.0.2-1_arm64.deb` from the
+[v1.0.2-1 release](https://github.com/LoSeitall/zero-cellular/releases/tag/v1.0.2-1)
 and verify it:
 
 ```sh
-sha256sum zero-cellular_1.0.1-1_arm64.deb
-# expected: 40406d66bf741e929c9a326de8100a4af31bd4457e06a99910ce4898c881100b
+sha256sum zero-cellular_1.0.2-1_arm64.deb
+# SHA-256: see the v1.0.2-1 release notes
 ```
 
 Install over ADB from a Mac/Linux host:
 
 ```sh
-adb push zero-cellular_1.0.1-1_arm64.deb /tmp/
-adb shell "sudo dpkg -i /tmp/zero-cellular_1.0.1-1_arm64.deb"
+adb push zero-cellular_1.0.2-1_arm64.deb /tmp/
+adb shell "sudo dpkg -i /tmp/zero-cellular_1.0.2-1_arm64.deb"
 ```
 
 Or over SSH:
 
 ```sh
-scp zero-cellular_1.0.1-1_arm64.deb pi@cardputer:/tmp/
-ssh pi@cardputer 'sudo dpkg -i /tmp/zero-cellular_1.0.1-1_arm64.deb'
+scp zero-cellular_1.0.2-1_arm64.deb pi@cardputer:/tmp/
+ssh pi@cardputer 'sudo dpkg -i /tmp/zero-cellular_1.0.2-1_arm64.deb'
 ```
 
 The package post-install script creates `/var/lib/zero-cellular`, enables
@@ -58,6 +58,38 @@ Notes:
 - Uninstall with `sudo dpkg -r zero-cellular`. Runtime data (SMS DB,
   logs, backups) stays in `/var/lib/zero-cellular`; remove it manually
   if you really want a clean slate.
+
+## SMS in CardDock / mobile mode (DJOneHub agent)
+
+Some QDC507 builds are left in the DJOneHub **mobile (iPhone / iPad)** USB
+profile (`diag,ecm,ffs,usb_mbim`). That profile removes the USB serial AT
+interface, so the AT-based path cannot start — but the DJOneHub agent is
+still running on the module and exposes SMS/telemetry over HTTP.
+
+When AT is unavailable, `zero-cellular-daemon` automatically uses that agent:
+
+- it runs `adb forward tcp:17575 tcp:7575` on the CardputerZero;
+- the SMS tab (`sms.list`, `sms.send`, `sms.delete_address`, live receive)
+  is served from `/api/sms` and `/api/sms/ack`;
+- the top-bar operator/band/signal comes from `/api/status`.
+
+Requirements:
+
+- the Debian `adb` package on the CardputerZero (`sudo apt install adb`);
+- the module in mobile mode with its ADB interface online (the udev rules in
+  this package grant the daemon access);
+- no ECM network service is needed or enabled on the host.
+
+Diagnose it with:
+
+```sh
+/usr/bin/zero-cellular-daemon --agent-probe
+```
+
+This is read-only and prints the agent health, modem status and SMS count.
+Calls/VoLTE audio still require the phone target profile (`2c7c:0125` with
+UAC); SMS, conversations and signal telemetry work in mobile mode without
+changing the module.
 
 ## Features
 
@@ -101,7 +133,7 @@ cargo test
 # Cross-compile for CardputerZero (arm64)
 cargo build --release --target aarch64-unknown-linux-gnu
 
-# Package zero-cellular_1.0.1-1_arm64.deb.
+# Package zero-cellular_1.0.2-1_arm64.deb.
 # Uses dpkg-deb when present; otherwise packaging/make-deb.py builds the
 # same ar/tar layout on macOS without dpkg.
 ./packaging/build-deb.sh
